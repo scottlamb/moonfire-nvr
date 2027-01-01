@@ -36,7 +36,8 @@ jobs:
         env:
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          RE='^## (v[0-9]+\.[0-9]+\.[0-9]+) \([0-9]{4}-[0-9]{2}-[0-9]{2}\)$'
+          N='(0|[1-9][0-9]*)'
+          RE="^## (v$N\.$N\.$N) \([0-9]{4}-[0-9]{2}-[0-9]{2}\)$"
           if [[ "$DRY_RUN" == true ]]; then
             # Use the latest version, even if there's an `unreleased` section above it.
             HEADING=$(grep -m1 -E "$RE" CHANGELOG.md)
@@ -54,12 +55,18 @@ jobs:
             exit 1
           fi
           TAG=${BASH_REMATCH[1]}
-          if [[ "$DRY_RUN" != true ]]; then
-            EXISTING=$(git ls-remote origin "refs/tags/$TAG")
-            if [[ -n "$EXISTING" ]]; then
-              echo "::error::Tag $TAG already exists. Is there a new version in CHANGELOG.md?"
+          PATCH=${BASH_REMATCH[4]}
+
+          # The version must be newer than any other with the same major and minor numbers.
+          LATEST_PATCH=$(git ls-remote --tags --refs origin "refs/tags/${TAG%.*}.*" \
+            | sed -nE 's|^.*refs/tags/v[0-9]+\.[0-9]+\.([0-9]+)$|\1|p' | sort -n | tail -1)
+          if [[ -n "$LATEST_PATCH" && "$PATCH" -le "$LATEST_PATCH" ]]; then
+            MSG="$TAG isn't newer than existing tag ${TAG%.*}.$LATEST_PATCH. Is there a new version in CHANGELOG.md?"
+            if [[ "$DRY_RUN" != true ]]; then
+              echo "::error::$MSG"
               exit 1
             fi
+            echo "::warning::$MSG"
           fi
           echo "version=$TAG$SUFFIX" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v6
@@ -216,6 +223,7 @@ jobs:
           docker manifest push "$DOCKER_TAG"
       # Create an annotated tag. The release action would create a lightweight
       # one on its own, and `git describe` in `build.rs` ignores those.
+      # See <https://github.com/orgs/community/discussions/4924>.
       - name: Tag
         if: ${{ !inputs.dry_run }}
         env:
