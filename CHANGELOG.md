@@ -8,6 +8,14 @@ upgrades, e.g. `v0.6.x` -> `v0.7.x`. The config file format and
 [API](ref/api.md) currently have no stability guarantees, so they may change
 even on minor releases, e.g. `v0.7.5` -> `v0.7.6`.
 
+## v0.7.34 (2027-01-01)
+
+*   bump minimum Rust version to 1.96.
+*   update Retina to
+    [v0.4.23](https://github.com/scottlamb/retina/blob/main/CHANGELOG.md#v0423-2026-12-28),
+    which improves compatibility with several camera models, including the
+    TP-Link Tapo C560WS, and reduces CPU usage.
+
 ## v0.7.33 (2026-10-04)
 
 *   update Retina to v0.4.21, fixing TP-Link Tapo cameras which failed 15

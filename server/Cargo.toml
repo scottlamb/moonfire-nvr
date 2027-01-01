@@ -5,7 +5,7 @@ authors = ["Scott Lamb <slamb@slamb.org>"]
 edition = "2021"
 resolver = "2"
 license-file = "../LICENSE.txt"
-rust-version = "1.91"
+rust-version = "1.96"
 publish = false
 
 [features]
@@ -27,7 +27,7 @@ members = ["base", "db"]
 base64 = "0.22.0"
 bytes = "1"
 derive_more = { version = "2.1.0", features = ["debug"] }
-h264-reader = "0.8.0"
+h264-reader = "0.9.0"
 itertools = "0.14.0"
 jiff = "0.2.1"
 nix = "0.27.0"
@@ -87,7 +87,7 @@ password-hash = "0.5.0"
 pretty-hex = { workspace = true }
 protobuf.workspace = true
 reffers.workspace = true
-retina = "0.4.21"
+retina = "0.4.23"
 ring = { workspace = true }
 rusqlite = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
