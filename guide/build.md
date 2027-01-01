@@ -125,22 +125,23 @@ cycle and slower performance.)
 
 ## Release procedure
 
-Releases are currently a bit manual. From a completely clean git work tree,
-
-1.  manually verify the current commit is pushed to github's master branch and
-    has a green checkmark indicating CI passed.
-2.  update versions:
-    *   update `server/Cargo.toml` version by hand; run `cargo test --workspace`
-        to update `Cargo.lock`.
-    *   ensure `README.md` and `CHANGELOG.md` refer to the new version.
-3.  run commands:
+1.  prepare a commit which adds the new version and today's date to the top of
+    `CHANGELOG.md`, and updates the version in `guide/install.md`.
+2.  push it to github's `master` branch, and wait for the green checkmark
+    indicating CI passed.
+3.  start the [release workflow](../.github/workflows/release.yml) from `master`,
+    via the "Run workflow" button on
+    [its page](https://github.com/scottlamb/moonfire-nvr/actions/workflows/release.yml)
+    or the following command:
     ```bash
-    VERSION=x.y.z
-    git commit -am "prepare version ${VERSION}"
-    git tag -a "v${VERSION}" -m "version ${VERSION}"
-    git push origin "v${VERSION}"
+    gh workflow run release.yml --ref master
     ```
 
-The rest should happen automatically—the tag push will fire off a GitHub
-Actions workflow which creates a release, cross-compiles statically compiled
-binaries for three different platforms, and uploads them to the release.
+The rest should happen automatically. The workflow cross-compiles statically
+linked binaries for three different platforms and pushes Docker images. If that
+all succeeds, it creates the git tag and the GitHub release. If something fails
+before then, push a fix to `master` and start the workflow again; there's no need
+to skip a version number.
+
+To try the workflow without publishing anything, add `-f dry_run=true`. This
+works from any branch.

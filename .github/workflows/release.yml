@@ -4,27 +4,64 @@ defaults:
   run:
     shell: bash
 
-env:
-  DOCKER_TAG: "ghcr.io/${{ github.repository }}:${{ github.ref_name }}"
-
+# Start this by hand once the release commit is on `master`. It releases the
+# version at the top of `CHANGELOG.md`, and creates the git tag only after
+# everything has built. So if a build fails, there's no tag to clean up: push a
+# fix to `master` and start again with the same version number.
 on:
-  push:
-    tags:
-      - v[0-9]+.*
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: build everything from any branch, but don't push Docker images, tag, or release"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ inputs.dry_run && github.run_id || 'publish' }}
+
+permissions:
+  contents: read
 
 jobs:
   base:
     runs-on: ubuntu-latest
+    outputs:
+      # The git tag, e.g. `v0.7.34`, or `v0.7.34-dry-run` in a dry run.
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: parse-changelog
-      - name: Generate changelog
+      - name: Determine version
+        id: version
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          VERSION_MINUS_V=${GITHUB_REF_NAME/#v/}
-          parse-changelog CHANGELOG.md $VERSION_MINUS_V > CHANGELOG-$GITHUB_REF_NAME.md
+          RE='^## (v[0-9]+\.[0-9]+\.[0-9]+) \([0-9]{4}-[0-9]{2}-[0-9]{2}\)$'
+          if [[ "$DRY_RUN" == true ]]; then
+            # Use the latest version, even if there's an `unreleased` section above it.
+            HEADING=$(grep -m1 -E "$RE" CHANGELOG.md)
+            SUFFIX=-dry-run
+          else
+            if [[ "$GITHUB_REF" != refs/heads/master ]]; then
+              echo "::error::Releases must be from master, not $GITHUB_REF."
+              exit 1
+            fi
+            HEADING=$(grep -m1 '^## ' CHANGELOG.md)
+            SUFFIX=
+          fi
+          if [[ ! "$HEADING" =~ $RE ]]; then
+            echo "::error::Top CHANGELOG.md heading should look like '## v1.2.3 (2027-01-31)', not '$HEADING'."
+            exit 1
+          fi
+          TAG=${BASH_REMATCH[1]}
+          if [[ "$DRY_RUN" != true ]]; then
+            EXISTING=$(git ls-remote origin "refs/tags/$TAG")
+            if [[ -n "$EXISTING" ]]; then
+              echo "::error::Tag $TAG already exists. Is there a new version in CHANGELOG.md?"
+              exit 1
+            fi
+          fi
+          echo "version=$TAG$SUFFIX" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v6
         with:
           node-version: 24
@@ -33,16 +70,30 @@ jobs:
       - run: cd ui && pnpm i --frozen-lockfile
       - run: cd ui && pnpm run build
       - run: cd ui && pnpm run test
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: parse-changelog
+      # GitHub renders newlines within a release's paragraphs as line breaks, so
+      # unwrap them.
+      - name: Generate release notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          VERSION_MINUS_V=${VERSION#v}
+          parse-changelog CHANGELOG.md "${VERSION_MINUS_V%-dry-run}" > wrapped.md
+          ui/node_modules/.bin/prettier --no-config --parser markdown --prose-wrap never \
+            < wrapped.md > "CHANGELOG-$VERSION.md"
+          (echo "# $VERSION"; cat "CHANGELOG-$VERSION.md") >> "$GITHUB_STEP_SUMMARY"
       # Upload the UI and changelog as *job* artifacts (not *release* artifacts), used below.
       - uses: actions/upload-artifact@v6
         with:
-          name: moonfire-nvr-ui-${{ github.ref_name }}
+          name: moonfire-nvr-ui-${{ steps.version.outputs.version }}
           path: ui/dist
           if-no-files-found: error
       - uses: actions/upload-artifact@v6
         with:
-          name: CHANGELOG-${{ github.ref_name }}
-          path: CHANGELOG-${{ github.ref_name }}.md
+          name: CHANGELOG-${{ steps.version.outputs.version }}
+          path: CHANGELOG-${{ steps.version.outputs.version }}.md
           if-no-files-found: error
 
   cross:
@@ -65,13 +116,16 @@ jobs:
             docker_platform: linux/arm/v7
       fail-fast: false
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.base.outputs.version }}
+      DOCKER_TAG: "ghcr.io/${{ github.repository }}:${{ needs.base.outputs.version }}"
     steps:
       - name: Checkout
         uses: actions/checkout@v6
       - name: Download UI
         uses: actions/download-artifact@v7
         with:
-          name: moonfire-nvr-ui-${{ github.ref_name }}
+          name: moonfire-nvr-ui-${{ needs.base.outputs.version }}
           path: ui/dist
 
       # actions-rust-cross doesn't actually use cross for x86_64.
@@ -84,15 +138,17 @@ jobs:
         env:
           UI_BUILD_DIR: ../ui/dist
 
-          # cross doesn't install `git` within its Docker container, so plumb
-          # the version through rather than try `git describe` from `build.rs`.
-          VERSION: ${{ github.ref_name }}
+          # `build.rs` uses this rather than `git describe`: the tag doesn't
+          # exist yet, and cross doesn't install `git` within its container.
+          VERSION: ${{ needs.base.outputs.version }}
         with:
           working-directory: server
           target: ${{ matrix.rust_target }}
           command: build
           args: --release --features bundled,mimalloc
-      - name: Upload Docker Artifact
+      - name: Build Docker image, and push unless in a dry run
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           tag="${DOCKER_TAG}-${{ matrix.arch }}"
           mkdir output
@@ -106,13 +162,17 @@ jobs:
           tar tvf output/fs-skel.tar
 
           ln ./server/target/${{ matrix.rust_target }}/release/moonfire-nvr output/
-          echo ${{secrets.GITHUB_TOKEN}} | docker login --username ${{github.actor}} --password-stdin ghcr.io
-          docker build --platform ${{ matrix.docker_platform }} --provenance=false --push --tag "${tag}" --file - output <<EOF
+          push=()
+          if [[ "$DRY_RUN" != true ]]; then
+            echo ${{secrets.GITHUB_TOKEN}} | docker login --username ${{github.actor}} --password-stdin ghcr.io
+            push=(--push)
+          fi
+          docker build --platform ${{ matrix.docker_platform }} --provenance=false "${push[@]}" --tag "${tag}" --file - output <<EOF
           FROM scratch
           LABEL org.opencontainers.image.title="Moonfire NVR"
           LABEL org.opencontainers.image.description="security camera network video recorder"
           LABEL org.opencontainers.image.source="https://github.com/${{ github.repository }}"
-          LABEL org.opencontainers.image.version="${{ github.ref_name }}"
+          LABEL org.opencontainers.image.version="${{ needs.base.outputs.version }}"
           ADD fs-skel.tar /
           COPY --chmod=755 ./moonfire-nvr /usr/local/bin/moonfire-nvr
           ENTRYPOINT ["/usr/local/bin/moonfire-nvr"]
@@ -121,7 +181,7 @@ jobs:
       - name: Upload Job Artifact
         uses: actions/upload-artifact@v6
         with:
-          name: moonfire-nvr-${{ github.ref_name }}-${{ matrix.arch }}
+          name: moonfire-nvr-${{ needs.base.outputs.version }}-${{ matrix.arch }}
           path: output/moonfire-nvr
           if-no-files-found: error
 
@@ -131,6 +191,9 @@ jobs:
     permissions:
       contents: write
       packages: write
+    env:
+      VERSION: ${{ needs.base.outputs.version }}
+      DOCKER_TAG: "ghcr.io/${{ github.repository }}:${{ needs.base.outputs.version }}"
     steps:
       - uses: actions/download-artifact@v7
         with:
@@ -139,20 +202,39 @@ jobs:
         run: find . -ls
       - name: Rearrange
         run: |
-          (cd artifacts/moonfire-nvr-ui-${GITHUB_REF_NAME} && zip -r ../../moonfire-nvr-ui-${GITHUB_REF_NAME}.zip .)
+          (cd artifacts/moonfire-nvr-ui-${VERSION} && zip -r ../../moonfire-nvr-ui-${VERSION}.zip .)
           (cd artifacts; for i in moonfire-nvr-*/moonfire-nvr; do mv $i "../$(dirname $i)"; done)
       - name: ls after rearranging
         run: find . -ls
       - name: Upload Docker Manifest (ghcr.io)
+        if: ${{ !inputs.dry_run }}
         run: |
           echo ${{secrets.GITHUB_TOKEN}} | docker login --username ${{github.actor}} --password-stdin ghcr.io
 
           # Note: keep these arches in sync with `cross` job matrix.
           docker manifest create "$DOCKER_TAG" "${DOCKER_TAG}"-{x86_64,aarch64,armv7l}
           docker manifest push "$DOCKER_TAG"
+      # Create an annotated tag. The release action would create a lightweight
+      # one on its own, and `git describe` in `build.rs` ignores those.
+      - name: Tag
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The tag can exist already if this is a re-run of a failed job.
+          EXISTING=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$VERSION^{}" | cut -f1)
+          if [[ "$EXISTING" == "$GITHUB_SHA" ]]; then
+            echo "$VERSION already points to $GITHUB_SHA"
+            exit 0
+          fi
+          TAG_SHA=$(gh api "repos/$GITHUB_REPOSITORY/git/tags" --jq .sha \
+            -f tag="$VERSION" -f message="version ${VERSION#v}" -f object="$GITHUB_SHA" -f type=commit)
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$VERSION" -f sha="$TAG_SHA"
       - name: Create GitHub release
+        if: ${{ !inputs.dry_run }}
         uses: softprops/action-gh-release@v2
         with:
-          body_path: artifacts/CHANGELOG-${{ github.ref_name }}/CHANGELOG-${{ github.ref_name }}.md
+          tag_name: ${{ needs.base.outputs.version }}
+          body_path: artifacts/CHANGELOG-${{ needs.base.outputs.version }}/CHANGELOG-${{ needs.base.outputs.version }}.md
           files: |
             moonfire-nvr-*
